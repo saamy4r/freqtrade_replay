@@ -27,6 +27,7 @@ freqtrade_replay/
 ├── clock.py         VirtualClock — wraps freezegun
 ├── exchange.py      ReplayExchange — offline OHLCV/ticker/orderbook
 ├── data_store.py    ReplayDataStore — loads feather files, serves time-gated slices
+├── data_fill.py     Finds gaps in the feather files, downloads and merges only those
 ├── parallel.py      ParallelAnalyzer — strategy analysis on a fork()ed worker pool
 ├── compare_replays.py  Diff the trades of two replay DBs (serial vs parallel check)
 ├── ui_patch.py      Serves a FreqUI copy whose browser-clock spots follow replay time
@@ -167,8 +168,9 @@ Subclasses `freqtrade.exchange.Exchange`. Overrides:
 `run_replay()` does, in order:
 
 1. **`_drop_db()`** — deletes `tradesv3_replay.sqlite` (+ WAL files) when `fresh=True`
-2. **Data validation** — validates all pairs, auto-downloads if data is missing or starts too late
-3. **Standard TF preload** — downloads all standard timeframes proactively (strategies may call `dp.get_pair_dataframe()` for any TF without declaring it in `informative_pairs()`)
+2. **Gap filling** (`data_fill.fill_gaps`) — downloads only the missing candles and merges them into the existing files
+   - covers all standard timeframes, not just the strategy's (strategies may call `dp.get_pair_dataframe()` for any TF without declaring it in `informative_pairs()`)
+3. **Data validation** — loads the files and checks warmup and range coverage of the strategy timeframe
 4. **`VirtualClock.start()`** — freeze time at `data_start` (= `start_dt - startup_candle_count × tf_secs`)
 5. **`ReplayExchange` construction**
 6. **Patch `ExchangeResolver.load_exchange`** → returns our exchange
@@ -255,8 +257,11 @@ Funding fees were previously a known divergence but are now fully implemented us
 - Feather files at `user_data/data/binance/futures/` named `{PAIR}-{TF}-futures.feather`
 - All timeframes in `data_store.TIMEFRAMES` are required (`1m` … `4h` and `1d`); missing files are auto-downloaded
 - Data must cover `startup_candle_count` candles before `start_dt` (default 50 × tf_secs worth of warmup)
-- Auto-download fetches 90 days before `start_dt` for warmup coverage
-- If a feather file starts after the required warmup start, it is deleted and re-downloaded
+- Existing candles are never deleted. `data_fill.py` looks for missing stretches before, after and inside each file, downloads them into a temp dir, merges, and replaces the file atomically. A failed download leaves the file as it was
+- Edge gaps always reach up to the existing data, even when the replay range is far away from it, so a download never creates a hole inside a file
+- When earlier candles are missing, 90 days before `start_dt` are fetched for warmup coverage
+- An unreadable file is renamed to `*.feather.unreadable` once its replacement has been downloaded
+- Gaps that cannot be filled (pair not listed yet, delisted) are logged as warnings and tried again on the next run
 
 ---
 
@@ -295,7 +300,7 @@ replay (login from `api_server` in `config.json`).
 | Symptom | Cause | Fix |
 |---|---|---|
 | `Pair X unavailable after download` | Pair delisted or renamed | Remove from config whitelist |
-| `need N warmup candles before ...` | Data file starts too late | Delete the feather file; auto-download will fetch from 90 days before start |
+| `need N warmup candles before ...` | The exchange has no earlier data (pair listed too recently) or the download failed | Check the download log above it; use a later start date |
 | `database is locked` | Two processes writing same SQLite | Check db_url — replay and viewer/live bot must use different files |
 | `funding fees will be 0.0 for this pair` warning | No `funding_rate`/`mark` feather data for the pair | Re-run `download-data --trading-mode futures` to fetch funding + mark candles |
 

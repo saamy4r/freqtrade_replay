@@ -20,7 +20,9 @@ image, the replay code, and its extra dependencies.
   - your strategy in `user_data/strategies/`
 
 Candle data does not have to be downloaded beforehand. The replay downloads
-whatever is missing into `user_data/data/` on the first run.
+whatever is missing into `user_data/data/`. If you already have data for part of
+the range, only the missing candles are downloaded and added to your existing
+files; nothing is deleted.
 
 ### 2. Run a replay
 

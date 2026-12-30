@@ -9,7 +9,6 @@ Patch surface beyond ReplayExchange:
 import logging
 import os
 import shutil
-import subprocess
 import sys
 import time
 from copy import deepcopy
@@ -26,7 +25,8 @@ from freqtrade.wallets import Wallets
 from freqtrade.worker import Worker
 
 from .clock import VirtualClock
-from .data_store import TIMEFRAMES, ReplayDataStore, feather_name
+from .data_fill import fill_gaps
+from .data_store import ReplayDataStore
 from .exchange import ReplayExchange
 from .parallel import ParallelAnalyzer
 from .ui_patch import install_replay_ui
@@ -118,82 +118,15 @@ def _normalise_pairs(pairs: list[str]) -> list[str]:
     return [pair.strip().upper() for pair in pairs]
 
 
-def _download_data(
-    config_path: str,
-    pairs: list[str],
-    start_dt: datetime,
-    end_dt: datetime,
-    datadir: str,
-    trading_mode: str = "futures",
-) -> None:
-    """Auto-download missing/stale OHLCV data via the freqtrade CLI."""
-    import pandas as pd
-
-    # freqtrade download-data appends /<trading_mode> to --datadir automatically.
-    # Our datadir already ends in /futures, so strip it to avoid double-nesting.
-    dl_datadir = Path(datadir)
-    if dl_datadir.name == trading_mode:
-        dl_datadir = dl_datadir.parent
-
-    # Go back 90 days before start to cover any startup_candle_count warmup
-    dl_start_dt = start_dt - timedelta(days=90)
-    dl_start = dl_start_dt.strftime("%Y%m%d")
-    dl_end = (end_dt + timedelta(days=1)).strftime("%Y%m%d")
-
-    # freqtrade download-data only appends forward — it won't extend an existing
-    # file backwards.  Delete files whose earliest candle is after dl_start_dt so
-    # they are fetched fresh with the full warmup range.
-    _need = pd.Timestamp(dl_start_dt)
-    need_ts = _need.tz_convert("UTC") if _need.tzinfo is not None else _need.tz_localize("UTC")
-    actual_datadir = Path(datadir)
-    for pair in pairs:
-        for tf in TIMEFRAMES:
-            path = actual_datadir / feather_name(pair, tf, trading_mode)
-            if not path.exists():
-                continue
-            try:
-                df = pd.read_feather(path, columns=["date"])
-                if df.empty:
-                    continue
-                earliest = df["date"].iloc[0]
-                if hasattr(earliest, "tzinfo") and earliest.tzinfo is None:
-                    earliest = earliest.tz_localize("UTC")
-                earliest = pd.Timestamp(earliest)
-                if earliest.tzinfo is None:
-                    earliest = earliest.tz_localize("UTC")
-                if earliest > need_ts:
-                    logger.info(
-                        "Removing %s (starts %s, need data before %s) — will re-download",
-                        path.name, earliest.isoformat(), dl_start_dt.isoformat(),
-                    )
-                    path.unlink()
-            except Exception as exc:
-                logger.warning("Could not inspect %s: %s — removing to force fresh download", path.name, exc)
-                path.unlink(missing_ok=True)
-
-    cmd = [
-        "freqtrade", "download-data",
-        "--config", config_path,
-        "--pairs", *pairs,
-        "--timeframes", *TIMEFRAMES,
-        "--timerange", f"{dl_start}-{dl_end}",
-        "--trading-mode", trading_mode,
-        "--datadir", str(dl_datadir),
-    ]
-    logger.info("Auto-downloading data for %s (%s → %s) …", pairs, dl_start, dl_end)
-    result = subprocess.run(cmd, check=False)
-    if result.returncode != 0:
-        logger.warning("download-data exited with code %d — proceeding anyway", result.returncode)
-
-
-
 def _load_informative_pairs(
     bot,
     store: "ReplayDataStore",
     exchange: "ReplayExchange",
     config_path: str,
     start_dt: datetime,
-    end_dt: datetime,
+    data_end: datetime,
+    tf: str,
+    startup_count: int,
     datadir: str,
     trading_mode: str,
 ) -> None:
@@ -207,41 +140,23 @@ def _load_informative_pairs(
         return
 
     extra: set[str] = set()
-    missing_tf_pairs: set[str] = set()
-
     for item in inf_pairs:
-        inf_pair = item[0]  # (pair, tf) or (pair, tf, candle_type)
-        inf_tf   = item[1]
+        inf_pair, inf_tf = item[0], item[1]  # (pair, tf) or (pair, tf, candle_type)
         if not store.has_pair(inf_pair):
             extra.add(inf_pair)
         elif not store.has_timeframe(inf_pair, inf_tf):
-            if inf_pair not in missing_tf_pairs:
-                logger.info(
-                    "Informative TF %s not on disk for %s — will download", inf_tf, inf_pair
-                )
-                missing_tf_pairs.add(inf_pair)
+            # Whitelist pairs already went through fill_gaps()
+            logger.warning("Informative TF %s is not available for %s", inf_tf, inf_pair)
 
-    if not extra and not missing_tf_pairs:
+    if not extra:
         return
 
-    # Re-download whitelist pairs that are missing a declared informative TF.
-    if missing_tf_pairs:
-        _download_data(config_path, list(missing_tf_pairs), start_dt, end_dt, datadir, trading_mode)
-        for pair in missing_tf_pairs:
-            store.load_extra_pair(pair)
-
-    # Load / download extra pairs not in whitelist.
-    if extra:
-        logger.info("Detected informative pairs not in whitelist: %s", sorted(extra))
-        missing: list[str] = []
-        for pair in sorted(extra):
-            if not store.load_extra_pair(pair):
-                missing.append(pair)
-        if missing:
-            logger.info("Downloading missing informative pair data: %s", missing)
-            _download_data(config_path, missing, start_dt, end_dt, datadir, trading_mode)
-            for pair in missing:
-                store.load_extra_pair(pair)
+    logger.info("Detected informative pairs not in whitelist: %s", sorted(extra))
+    fill_gaps(
+        config_path, sorted(extra), start_dt, data_end, tf, startup_count, datadir, trading_mode
+    )
+    for pair in sorted(extra):
+        store.load_extra_pair(pair)
 
     # Register informative pairs in the exchange market map so Freqtrade
     # doesn't reject them as unknown symbols.
@@ -372,56 +287,30 @@ def run_replay(
     tf_secs: int = timeframe_to_seconds(tf)
 
     # ------------------------------------------------------------------ #
-    # 2. Load and validate historical data — auto-download if stale/missing #
+    # 2. Fill gaps in the historical data, then load and validate it         #
     # ------------------------------------------------------------------ #
     startup_count: int = config.get("startup_candle_count", 50)
     data_start = start_dt - timedelta(seconds=startup_count * tf_secs)
 
     trading_mode = config.get("trading_mode", "futures")
+    # Candles only exist up to now.  Taken before the virtual clock starts.
+    data_end = min(end_dt, datetime.now(timezone.utc))
+
+    # Covers all standard timeframes, not just the strategy's: strategies can
+    # call dp.get_pair_dataframe(pair, any_tf) at runtime without declaring the
+    # TF in informative_pairs(), and we can't introspect that at startup.
+    fill_gaps(config_path, pairs, start_dt, data_end, tf, startup_count, datadir, trading_mode)
     store = ReplayDataStore(datadir, pairs, trading_mode=trading_mode)
 
-    missing: list[str] = []
+    unavailable: list[str] = []
     for pair in pairs:
         try:
             store.validate(pair, tf, start_dt, end_dt, startup_count)
         except ValueError as exc:
-            logger.warning("Data gap detected — will auto-download: %s", exc)
-            missing.append(pair)
-
-    if missing:
-        _download_data(config_path, missing, start_dt, end_dt, datadir, trading_mode)
-        # Reload store with fresh files
-        store = ReplayDataStore(datadir, pairs, trading_mode=trading_mode)
-        still_missing: list[str] = []
-        for pair in pairs:
-            try:
-                store.validate(pair, tf, start_dt, end_dt, startup_count)
-            except ValueError as exc:
-                still_missing.append(pair)
-                logger.error(
-                    "Pair %s unavailable after download (delisted or renamed?): %s", pair, exc
-                )
-        if still_missing:
-            raise SystemExit(
-                f"Cannot replay — remove these pairs from your config: {still_missing}"
-            )
-
-    # Proactively ensure all standard timeframes are on disk for every whitelist
-    # pair.  Strategies can call dp.get_pair_dataframe(pair, any_tf) at runtime
-    # without declaring the TF in informative_pairs() (the ECRV2 manual-merge
-    # pattern).  We can't introspect that at startup, so we guarantee all
-    # standard TFs are available upfront rather than failing silently mid-replay.
-    inf_tf_missing = [
-        pair for pair in pairs
-        if any(not store.has_timeframe(pair, t) for t in TIMEFRAMES)
-    ]
-    if inf_tf_missing:
-        logger.info(
-            "Some standard informative TFs missing for %s — downloading all standard TFs …",
-            inf_tf_missing,
-        )
-        _download_data(config_path, inf_tf_missing, start_dt, end_dt, datadir, trading_mode)
-        store = ReplayDataStore(datadir, pairs, trading_mode=trading_mode)
+            unavailable.append(pair)
+            logger.error("Pair %s unavailable (delisted or renamed?): %s", pair, exc)
+    if unavailable:
+        raise SystemExit(f"Cannot replay — remove these pairs from your config: {unavailable}")
 
     # ------------------------------------------------------------------ #
     # 3. Virtual clock                                                      #
@@ -560,7 +449,10 @@ def run_replay(
 
         # Load informative pairs declared by the strategy (e.g. BTC as a filter).
         # These are not in the user's --pairs list so the store doesn't have them yet.
-        _load_informative_pairs(bot, store, exchange, config_path, start_dt, end_dt, datadir, trading_mode)
+        _load_informative_pairs(
+            bot, store, exchange, config_path, start_dt, data_end,
+            tf, startup_count, datadir, trading_mode,
+        )
 
         # ---------------------------------------------------------------- #
         # 7b. Enable intra-candle simulation via 1-minute sub-steps          #
