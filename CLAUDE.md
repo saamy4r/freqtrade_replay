@@ -159,9 +159,18 @@ Subclasses `freqtrade.exchange.Exchange`. Overrides:
 | `check_dry_limit_order_filled` | Uses candle high/low for deferred orders (stop accuracy), exact-touch tick-aligned semantics |
 | `get_fee` | Maker 0.02% / taker 0.05% (Binance USDT-M futures); freqtrade dry-run passes taker for market + immediately-crossed limit orders |
 | `get_funding_fees` | Computed from local `funding_rate` + `mark` feather files |
+| `load_leverage_tiers`, `dry_run_liquidation_price` | Delegate to freqtrade's `Binance` class (we subclass the generic `Exchange`, which has neither the bundled tier file nor Binance's formula) |
+| `fetch_funding_rates` | Last replay price as `markPrice`; cross-margin liquidation reads it for the other open positions |
+| `get_max_leverage` | The pair's real maximum from the tiers; 125 when the pair has no tiers |
 | `set_leverage`, `set_margin_mode` | No-ops |
 
 **Intra-candle fill logic**: For deferred orders (existing open orders being re-checked), the exchange uses the last completed candle's `high`/`low` to determine if a stoploss or limit order crossed, not the synthetic close±spread book. This matches live bot accuracy and is why `--sub-step 1m` gives the most accurate results.
+
+**Liquidation**: `trade.liquidation_price` is set by freqtrade on every fill, and
+`ft_stoploss_reached()` exits with `exit_reason` `liquidation`, as in a real dry-run
+(including the default 5% `liquidation_buffer`). `fetchLeverageTiers` must stay in
+`_SUPPORTED_CAPABILITIES`: without it `get_maintenance_ratio_and_amt()` raises, freqtrade
+only logs "Unable to calculate liquidation price", and positions can lose more than their margin.
 
 ### `runner.py` — Core orchestration
 
@@ -247,6 +256,7 @@ All patches are restored in a `try/finally` block in `run_replay()`.
 4. **Decision granularity** — the live bot re-evaluates stops/exits every `process_throttle_secs` (~5–10 s) at real-time prices; the replay decides once per sub-step (60 s at `--sub-step 1m`) at 1m-candle prices, so stop/target exits can fire up to a minute later than live.
 5. **Entry limit fills** — the replay fills a limit placed at the synthetic ask immediately (taker fee); a real dry-run usually rests a few seconds and fills as maker (0.02% vs 0.05% — replay is slightly pessimistic on entry fees).
 6. **Amount precision** — real Binance amount steps (e.g. whole contracts for BEAT, 0.01 for BNB) are not modelled; the replay uses 1e-8, so position amounts/stakes can differ from live by up to one amount-step (<1%).
+7. **Liquidation** — checked once per sub-step against the last 1m close, like stops: a wick that recovers within the minute doesn't liquidate, and the exit fills at that close, not at the liquidation price. Binance uses the mark price. The tiers are the current ones bundled with freqtrade, not those of the replayed date. Pairs without tiers (warned at startup) are never liquidated.
 
 Funding fees were previously a known divergence but are now fully implemented using the local `funding_rate` and `mark` feather files downloaded alongside OHLCV data.
 

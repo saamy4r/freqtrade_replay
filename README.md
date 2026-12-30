@@ -181,7 +181,7 @@ Freqtrade Replay replaces three components at runtime:
 
 - **Exchange** — serves OHLCV data from local feather files instead of Binance
 - **Clock** — advances virtual time instantly instead of waiting for real time
-- **Bot** — the real `FreqtradeBot` runs unchanged: signals, DCA, stoploss, fees, and order matching all behave as in production
+- **Bot** — the real `FreqtradeBot` runs unchanged: signals, DCA, stoploss, liquidation, fees, and order matching all behave as in production
 
 ### Intra-candle accuracy
 

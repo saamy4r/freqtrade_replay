@@ -13,6 +13,9 @@ Patch surface (methods overridden here):
   set_leverage        → no-op
   set_margin_mode     → no-op
   get_positions       → {} (futures position fetching not needed in dry-run)
+  load_leverage_tiers,
+  dry_run_liquidation_price → freqtrade's own Binance implementation
+  fetch_funding_rates → mark price from the replay data (cross-margin liquidation)
 
 Everything else — dry_run order creation/filling, fee calculation, DCA,
 virtual wallet — is inherited unchanged from Exchange.
@@ -23,7 +26,7 @@ import math
 from datetime import datetime
 from unittest.mock import MagicMock
 
-from freqtrade.exchange import Exchange
+from freqtrade.exchange import Binance, Exchange
 
 from .clock import VirtualClock
 from .data_store import ReplayDataStore
@@ -73,6 +76,7 @@ _SUPPORTED_CAPABILITIES = {
     "fetchBalance",
     "setLeverage",
     "setMarginMode",
+    "fetchLeverageTiers",  # required by get_maintenance_ratio_and_amt()
 }
 
 
@@ -95,6 +99,14 @@ class ReplayExchange(Exchange):
         super().__init__(config, validate=False)
         # Pre-populate markets so get_markets() / verify_whitelist() works
         self._markets = {pair: self._make_market(pair, store) for pair in store._pairs}
+        if not self._is_spot():
+            self.fill_leverage_tiers()
+            missing = [pair for pair in store._pairs if pair not in self._leverage_tiers]
+            if missing:
+                logger.warning(
+                    "No Binance leverage tiers for %s: these pairs will never be liquidated",
+                    ", ".join(missing),
+                )
 
     def _make_market(self, pair: str, store: ReplayDataStore) -> dict:
         """Minimal market dict satisfying Freqtrade's market structure.
@@ -447,7 +459,32 @@ class ReplayExchange(Exchange):
         )
 
     def get_max_leverage(self, pair: str, stake_amount: float | None) -> float:
-        return 125.0  # Binance futures max; lets strategy.leverage() value pass through unchanged
+        # Cap leverage like Binance does: above a pair's real maximum, the
+        # maintenance margin exceeds the position's margin and it would be
+        # liquidated right after opening.
+        if pair in self._leverage_tiers:
+            return super().get_max_leverage(pair, stake_amount)
+        return 125.0  # no tier data: let strategy.leverage() pass through unchanged
+
+    # ------------------------------------------------------------------
+    # Liquidation — freqtrade's Binance code, which this class doesn't inherit
+    # ------------------------------------------------------------------
+
+    def load_leverage_tiers(self) -> dict[str, list[dict]]:
+        # In dry-run this reads the tier file bundled with freqtrade (no network).
+        return Binance.load_leverage_tiers(self)
+
+    def dry_run_liquidation_price(self, *args, **kwargs) -> float | None:
+        return Binance.dry_run_liquidation_price(self, *args, **kwargs)
+
+    def fetch_funding_rates(self, symbols: list[str] | None = None) -> dict[str, dict[str, float]]:
+        """Mark prices of the other open positions, for cross-margin liquidation.
+        Uses the last price: local mark candles are 1h, too coarse for this."""
+        now = self._replay_clock.now()
+        return {
+            pair: {"markPrice": self._replay_store.get_last_price(pair, now)}
+            for pair in symbols or []
+        }
 
     def set_leverage(
         self, leverage: float, pair: str | None = None, accept_fail: bool = False
